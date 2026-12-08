@@ -244,25 +244,20 @@
   <div class="auth-box">
     <div class="auth-logo">Family Finance</div>
     <div class="auth-title">Credits Tracker</div>
-    <div class="auth-sub">Enter your username to load your data.<br/>New username = new account, automatically.</div>
+    <div class="auth-sub">Sign in with your username and password.</div>
 
     <div id="step-username">
-      <label class="auth-label">Your Username</label>
+      <label class="auth-label">Username</label>
       <input class="auth-input" type="text" id="username-input"
-        placeholder="e.g. musk, prakash"
+        placeholder="e.g. prakash"
+        onkeydown="if(event.key==='Enter') document.getElementById('password-input').focus()"
+        autocomplete="username" autocapitalize="off" />
+      <label class="auth-label">Password</label>
+      <input class="auth-input" type="password" id="password-input"
+        placeholder="Password"
         onkeydown="if(event.key==='Enter') enterApp()"
-        autocomplete="off" autocapitalize="off" />
-      <button class="auth-btn" id="enter-btn" onclick="enterApp()">Enter →</button>
-    </div>
-
-    <div id="step-adminpass" style="display:none">
-      <label class="auth-label">Admin Password</label>
-      <div class="admin-pass-box">
-        <input type="password" id="admin-pass-input"
-          placeholder="Enter admin password"
-          onkeydown="if(event.key==='Enter') submitAdminPass()" />
-        <button class="auth-btn" id="admin-pass-btn" onclick="submitAdminPass()">Unlock Admin →</button>
-      </div>
+        autocomplete="current-password" />
+      <button class="auth-btn" id="enter-btn" onclick="enterApp()">Sign In →</button>
     </div>
 
     <div class="auth-error" id="auth-error"></div>
@@ -270,7 +265,7 @@
       <div class="users-label">Recent logins</div>
       <div class="user-chips" id="user-chips"></div>
     </div>
-    <div class="auth-hint">No password needed. Just remember your username.<br/>Each username has its own private data.</div>
+    <div class="auth-hint">Family members only.<br/>Need access? <a href="admin-register.html" style="color:inherit">Request it here</a>.</div>
   </div>
 </div>
 
@@ -282,6 +277,7 @@
     </div>
     <div class="topbar-right">
       <div class="user-badge" id="user-badge">—</div>
+      <button class="btn-sm" onclick="changePassword()" title="Change password">🔑</button>
       <button class="btn-sm" onclick="downloadCSV()">⬇ CSV</button>
       <button class="btn-sm btn-out" onclick="logout()">Sign Out</button>
     </div>
@@ -355,6 +351,14 @@ const fmtF = n => `₹${Math.abs(n).toLocaleString('en-IN')}`;
 const today = () => new Date().toISOString().split('T')[0];
 const monthLbl = m => { const [y,mo]=m.split('-'); return new Date(+y,+mo-1).toLocaleString('default',{month:'short',year:'2-digit'}); };
 
+// Login uses Supabase Auth. Each username maps to a synthetic email
+// (no mail is ever sent). Must match supabase/secure-auth-migration.sql.
+const EMAIL_DOMAIN = 'credits-tracker.vercel.app';
+const USERNAME_RE = /^[a-z0-9._-]{2,32}$/;
+const toEmail = u => `${u}@${EMAIL_DOMAIN}`;
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
+  ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
+
 function toast(msg, isErr=false) {
   const t = document.getElementById('toast');
   t.textContent = msg;
@@ -374,68 +378,57 @@ function renderUserChips() {
   const users = loadKnownUsers();
   if (!users.length) return;
   document.getElementById('users-online').style.display = '';
-  document.getElementById('user-chips').innerHTML = users.map(u =>
-    `<div class="user-chip" onclick="quickLogin('${u}')">${u}</div>`).join('');
+  document.getElementById('user-chips').innerHTML = users
+    .filter(u => USERNAME_RE.test(u))
+    .map(u => `<div class="user-chip" data-u="${esc(u)}" onclick="quickLogin(this.dataset.u)">${esc(u)}</div>`).join('');
 }
 function quickLogin(u) {
   document.getElementById('username-input').value = u;
-  enterApp();
+  document.getElementById('password-input').focus();
 }
 
 async function enterApp() {
   const raw = document.getElementById('username-input').value.trim().toLowerCase();
-  if (!raw) { document.getElementById('auth-error').textContent = 'Please enter a username'; return; }
-  if (raw.length < 2) { document.getElementById('auth-error').textContent = 'Username too short'; return; }
+  const pass = document.getElementById('password-input').value;
+  const err = document.getElementById('auth-error');
+  if (!USERNAME_RE.test(raw)) { err.textContent = 'Enter a valid username'; return; }
+  if (!pass) { err.textContent = 'Enter your password'; return; }
 
   const btn = document.getElementById('enter-btn');
   btn.disabled = true;
   btn.textContent = 'Checking...';
-  document.getElementById('auth-error').textContent = '';
+  err.textContent = '';
 
-  const { data } = await sb.from('admins').select('username,role').eq('username', raw).maybeSingle();
+  const { error } = await sb.auth.signInWithPassword({ email: toEmail(raw), password: pass });
 
-  if (data) {
-    USERNAME = raw;
-    USER_ROLE = data.role;
-    document.getElementById('step-username').style.display = 'none';
-    document.getElementById('step-adminpass').style.display = '';
-    document.getElementById('admin-pass-input').focus();
+  if (error) {
+    err.textContent = 'Wrong username or password';
   } else {
-    USERNAME = raw;
-    USER_ROLE = "user";
-    saveKnownUser(raw);
-    await trackLogin(raw);
-    await loadAll();
-    launchApp();
+    document.getElementById('password-input').value = '';
+    await startSession(raw, true);
   }
 
   btn.disabled = false;
-  btn.textContent = 'Enter →';
+  btn.textContent = 'Sign In →';
 }
 
-async function submitAdminPass() {
-  const pass = document.getElementById('admin-pass-input').value;
-  if (!pass) return;
+// Runs after a successful sign-in, or on page load if still signed in.
+async function startSession(username, isNewLogin) {
+  USERNAME = username;
+  const { data } = await sb.from('admins').select('role').eq('username', username).maybeSingle();
+  USER_ROLE = data?.role || 'user';
+  saveKnownUser(username);
+  if (isNewLogin) await trackLogin(username);
+  await loadAll();
+  launchApp();
+}
 
-  const btn = document.getElementById('admin-pass-btn');
-  btn.disabled = true;
-  btn.textContent = 'Checking...';
-  document.getElementById('auth-error').textContent = '';
-
-  const { data } = await sb.from('admins').select('password,role').eq('username', USERNAME).single();
-
-  if (data && pass === data.password) {
-    USER_ROLE = data.role;
-    saveKnownUser(USERNAME);
-    await trackLogin(USERNAME);
-    await loadAll();
-    launchApp();
-  } else {
-    document.getElementById('auth-error').textContent = 'Wrong password';
-  }
-
-  btn.disabled = false;
-  btn.textContent = 'Unlock Admin →';
+async function changePassword() {
+  const p = prompt('New password (at least 8 characters):');
+  if (p === null) return;
+  if (p.length < 8) { toast('Password must be at least 8 characters', true); return; }
+  const { error } = await sb.auth.updateUser({ password: p });
+  toast(error ? error.message : 'Password changed ✓', !!error);
 }
 
 function launchApp() {
@@ -454,17 +447,16 @@ function launchApp() {
   positionFabDefault();
 }
 
-function logout() {
+async function logout() {
+  await sb.auth.signOut();
   USERNAME = null; USER_ROLE = "user"; VIEWING_USER = null;
   STATE = { credits:[], disbursements:[], bills:[], ccBills:[], inflows:[], bankAccounts:[] };
   resetChat();
   document.getElementById('chat-widget').style.display = 'none';
   document.getElementById('chat-panel').classList.remove('open');
   document.getElementById('username-input').value = '';
-  document.getElementById('admin-pass-input').value = '';
+  document.getElementById('password-input').value = '';
   document.getElementById('auth-error').textContent = '';
-  document.getElementById('step-username').style.display = '';
-  document.getElementById('step-adminpass').style.display = 'none';
   document.getElementById('auth-screen').style.display = 'flex';
   document.getElementById('app-screen').className = '';
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -475,11 +467,9 @@ function logout() {
 }
 
 async function trackLogin(username) {
-  const { data: admin } = await sb.from("admins").select("role").eq("username", username).maybeSingle();
-  const role = admin?.role || "user";
-  const { data } = await sb.from("app_users").select("login_count").eq("username", username).single();
+  const { data } = await sb.from("app_users").select("login_count").eq("username", username).maybeSingle();
   const count = (data?.login_count || 0) + 1;
-  await sb.from("app_users").upsert({ username, role, login_count: count, last_login: new Date().toISOString() });
+  await sb.from("app_users").upsert({ username, role: USER_ROLE, login_count: count, last_login: new Date().toISOString() });
 }
 
 const uid = () => VIEWING_USER || USERNAME;
@@ -547,7 +537,7 @@ function renderDashboard() {
     ${USER_ROLE==="super_admin" && VIEWING_USER ? `
     <div class="card card-blue" style="margin-bottom:14px">
       <div style="display:flex;justify-content:space-between;align-items:center">
-        <div><b>Viewing Dashboard:</b> ${VIEWING_USER}</div>
+        <div><b>Viewing Dashboard:</b> ${esc(VIEWING_USER)}</div>
         <button class="btn-add btn-blue" onclick="exitUserView()">Back To My Dashboard</button>
       </div>
     </div>` : ""}
@@ -602,7 +592,7 @@ async function renderAdmin() {
     <div class="card">
       <div class="sec-label">All Users — ${users.length} registered</div>
       ${users.length===0 ? '<div class="empty">No users yet</div>' : users.map((u,i) => {
-        const initials = u.username.slice(0,2).toUpperCase();
+        const initials = esc(u.username.slice(0,2).toUpperCase());
         const color = colors[i % colors.length];
         const lastLogin = u.last_login
           ? new Date(u.last_login).toLocaleString('en-IN',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})
@@ -613,14 +603,14 @@ async function renderAdmin() {
         return `<div class="user-row">
           <div class="user-avatar" style="background:${color}">${initials}</div>
           <div class="user-info">
-            <div class="user-name">${u.username}</div>
+            <div class="user-name">${esc(u.username)}</div>
             <div class="user-meta-text">Joined: ${joined} · Last seen: ${lastLogin}</div>
           </div>
           <div class="user-stats">
             <div class="user-stat-val">${u.login_count || 1}</div>
             <div class="user-stat-lbl">logins</div>
             ${USER_ROLE==="super_admin" && u.username !== USERNAME ? `
-              <button class="btn-sm" style="margin-top:6px" onclick="viewUser('${u.username}')">View Dashboard</button>
+              <button class="btn-sm" style="margin-top:6px" data-u="${esc(u.username)}" onclick="viewUser(this.dataset.u)">View Dashboard</button>
             ` : ""}
           </div>
         </div>`;
@@ -1066,7 +1056,7 @@ function renderChatMessages() {
   }
   el.innerHTML = chatHistory.map(m => `
     <div class="chat-row ${m.role==='user'?'user':''}">
-      <div class="chat-bubble ${m.role}${m.thinking?' thinking':''}">${m.text}</div>
+      <div class="chat-bubble ${m.role}${m.thinking?' thinking':''}">${esc(m.text).replace(/\n/g,'<br>')}</div>
     </div>`).join('');
   el.scrollTop = el.scrollHeight;
 }
@@ -1186,7 +1176,7 @@ async function exitUserView() {
 }
 
 async function renderApprovals() {
-  const {data:requests, error} = await sb.from("admin_requests").select("*").eq("status","pending").order("requested_at",{ascending:false});
+  const {data:requests, error} = await sb.from("admin_requests").select("id,username,status,requested_at").eq("status","pending").order("requested_at",{ascending:false});
   document.getElementById("tab-approvals").innerHTML = `
     <div class="card">
       <div class="sec-label">Pending Admin Requests (${requests ? requests.length : 0})</div>
@@ -1195,21 +1185,21 @@ async function renderApprovals() {
         : requests.map(r=>`
           <div class="user-row">
             <div class="user-info">
-              <div class="user-name">${r.username}</div>
+              <div class="user-name">${esc(r.username)}</div>
               <div class="user-meta-text">Requested: ${new Date(r.requested_at).toLocaleString()}</div>
             </div>
-            <button class="btn-add btn-green" onclick="approveAdmin(${r.id})">Approve</button>
-            <button class="btn-add btn-red" onclick="rejectAdmin(${r.id})">Reject</button>
+            <button class="btn-add btn-green" onclick="approveAdmin(${Number(r.id)})">Approve</button>
+            <button class="btn-add btn-red" onclick="rejectAdmin(${Number(r.id)})">Reject</button>
           </div>`).join('')}
     </div>`;
 }
 
 async function approveAdmin(id) {
-  const {data:req, error} = await sb.from("admin_requests").select("*").eq("id",id).single();
+  const {data:req, error} = await sb.from("admin_requests").select("id,username,status").eq("id",id).single();
   if(error) { toast(error.message, true); return; }
   const {data:exists} = await sb.from("admins").select("id").eq("username",req.username).maybeSingle();
   if(exists) { toast("Already an admin", true); return; }
-  const {error:insertError} = await sb.from("admins").insert({ username:req.username, password:req.password, role:"admin" });
+  const {error:insertError} = await sb.from("admins").insert({ username:req.username, role:"admin" });
   if(insertError) { toast(insertError.message, true); return; }
   await sb.from("admin_requests").update({ status:"approved", approved_by:USERNAME, approved_at:new Date().toISOString() }).eq("id",id);
   renderApprovals(); updateApprovalBadge(); toast("Admin Approved");
@@ -1222,7 +1212,7 @@ async function rejectAdmin(id) {
 
 async function updateApprovalBadge() {
   if(USER_ROLE !== "super_admin") return;
-  const {count, error} = await sb.from("admin_requests").select("*",{count:"exact",head:true}).eq("status","pending");
+  const {count, error} = await sb.from("admin_requests").select("id",{count:"exact",head:true}).eq("status","pending");
   if(error) return;
   const btn = document.getElementById("approval-tab-btn");
   btn.innerHTML = count > 0 ? `Approvals 🔴 (${count})` : "Approvals";
@@ -1252,6 +1242,13 @@ function downloadCSV() {
 
 renderUserChips();
 initChatFab();
+
+// Stay signed in across page reloads
+(async () => {
+  const { data } = await sb.auth.getSession();
+  const email = data?.session?.user?.email || '';
+  if (email.endsWith('@' + EMAIL_DOMAIN)) await startSession(email.split('@')[0], false);
+})();
 </script>
 </body>
 </html>

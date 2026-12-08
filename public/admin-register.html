@@ -79,6 +79,10 @@
         console.warn('Telegram notify failed:', e);
     }
 }
+    // Must match index.html and supabase/secure-auth-migration.sql
+    const EMAIL_DOMAIN = 'credits-tracker.vercel.app';
+    const USERNAME_RE  = /^[a-z0-9._-]{2,32}$/;
+
     async function submitRequest() {
         const username = document.getElementById('username').value.trim().toLowerCase();
         const password = document.getElementById('password').value;
@@ -87,64 +91,59 @@
         const btn      = document.getElementById('submit-btn');
 
         msg.className = 'msg';
-        msg.innerHTML = '';
+        msg.textContent = '';
 
         if (!username || !password) {
             msg.classList.add('error');
-            msg.innerHTML = 'Please fill all fields.';
+            msg.textContent = 'Please fill all fields.';
             return;
         }
 
-        if (username.length < 2) {
+        if (!USERNAME_RE.test(username)) {
             msg.classList.add('error');
-            msg.innerHTML = 'Username too short.';
+            msg.textContent = 'Username: 2-32 characters, only a-z, 0-9, dot, dash, underscore.';
             return;
         }
 
-        if (password.length < 4) {
+        if (password.length < 8) {
             msg.classList.add('error');
-            msg.innerHTML = 'Password must be at least 4 characters.';
+            msg.textContent = 'Password must be at least 8 characters.';
             return;
         }
 
         if (password !== confirm) {
             msg.classList.add('error');
-            msg.innerHTML = 'Passwords do not match.';
+            msg.textContent = 'Passwords do not match.';
             return;
         }
 
         btn.disabled = true;
         btn.innerHTML = '<span class="spinner"></span>Submitting…';
 
-        // Already an admin?
-        const { data: admin } = await sb
-            .from('admins')
-            .select('id')
-            .eq('username', username)
-            .maybeSingle();
+        // Create the account (Supabase stores the password hashed)
+        const { data, error: signUpError } = await sb.auth.signUp({
+            email: `${username}@${EMAIL_DOMAIN}`,
+            password
+        });
 
-        if (admin) {
-            showError(btn, msg, 'Username already exists as an admin.');
+        if (signUpError) {
+            showError(btn, msg, /already registered|already exists/i.test(signUpError.message)
+                ? 'That username is already taken.'
+                : signUpError.message);
             return;
         }
 
-        // Already has a pending request?
-        const { data: req } = await sb
-            .from('admin_requests')
-            .select('id')
-            .eq('username', username)
-            .eq('status', 'pending')
-            .maybeSingle();
-
-        if (req) {
-            showError(btn, msg, 'A request for this username is already pending.');
+        if (!data.session) {
+            showError(btn, msg, 'Account created, but email confirmation is switched on in Supabase. Ask the super admin to turn off "Confirm email".');
             return;
         }
 
-        // Insert the request
+        // File the request for this (now signed-in) username
         const { error } = await sb
             .from('admin_requests')
-            .insert({ username, password, status: 'pending' });
+            .insert({ username, status: 'pending' });
+
+        await sb.auth.signOut();
 
         if (error) {
             showError(btn, msg, error.message);
@@ -169,7 +168,7 @@
         btn.disabled = false;
         btn.innerHTML = 'Submit Request';
         msg.classList.add('error');
-        msg.innerHTML = text;
+        msg.textContent = text;
     }
 </script>
 </body>
